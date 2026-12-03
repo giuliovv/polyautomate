@@ -10,10 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import requests
+from polyautomate.clients.data_api_v2 import fetch_pages, fetch_value
 
 DEFAULT_STATE_PATH = Path("/var/lib/polyautomate/longshot-state.json")
-DATA_API_BASE_URL = "https://data-api.polymarket.com"
 SINCE_2026_TS = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
 
 
@@ -178,7 +177,9 @@ def _activity_time(row: dict[str, Any]) -> datetime:
 
 
 def _trade_key(row: dict[str, Any]) -> tuple[str, str]:
-    return (str(row.get("conditionId") or row.get("slug") or ""), str(row.get("outcomeIndex") or row.get("outcome") or ""))
+    outcome_index = row.get("outcomeIndex")
+    return (str(row.get("conditionId") or row.get("slug") or ""),
+            str(outcome_index if outcome_index is not None else row.get("outcome") or ""))
 
 
 def realized_activity_summary(activity: list[dict[str, Any]], *, since_ts: int = SINCE_2026_TS) -> dict[str, Any]:
@@ -202,7 +203,7 @@ def realized_activity_summary(activity: list[dict[str, Any]], *, since_ts: int =
         key = _trade_key(row)
         if kind == "TRADE" and str(row.get("side") or "").upper() == "BUY":
             size = _as_float(row.get("size"))
-            cost = _as_float(row.get("usdcSize") or row.get("size"))
+            cost = _as_float(row.get("usdcSize") if row.get("usdcSize") is not None else row.get("size"))
             total_bought += cost
             buys.setdefault(key, []).append(
                 {
@@ -216,7 +217,7 @@ def realized_activity_summary(activity: list[dict[str, Any]], *, since_ts: int =
             )
         elif kind == "REDEEM":
             redeem_size = _as_float(row.get("size"))
-            proceeds = _as_float(row.get("usdcSize") or row.get("size"))
+            proceeds = _as_float(row.get("usdcSize") if row.get("usdcSize") is not None else row.get("size"))
             remaining_size = redeem_size
             matched_cost = 0.0
             lots = buys.get(key, [])
@@ -269,55 +270,48 @@ def realized_activity_summary(activity: list[dict[str, Any]], *, since_ts: int =
 
 
 def fetch_data_api_portfolio(user: str, *, timeout: int = 20) -> dict[str, Any]:
-    positions: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        response = requests.get(
-            f"{DATA_API_BASE_URL}/positions",
-            params={
-                "user": user,
-                "limit": 500,
-                "offset": offset,
-                "sizeThreshold": 0,
-                "sortBy": "CURRENT",
-                "sortDirection": "DESC",
-            },
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise ValueError(f"unexpected positions response for {user}: {batch!r}")
-        positions.extend([p for p in batch if isinstance(p, dict)])
-        if len(batch) < 500:
-            break
-        offset += 500
+    position_rows = fetch_pages("positions", {"user": user, "status": "OPEN", "limit": 500}, timeout=timeout)
+    value_payload = fetch_value(user, timeout=timeout)
+    activity_rows = fetch_pages("activity", {
+        "user": user,
+        "limit": 500,
+        "start": SINCE_2026_TS,
+        "exclude_deposits_withdrawals": "false",
+    }, timeout=timeout)
 
-    value_response = requests.get(f"{DATA_API_BASE_URL}/value", params={"user": user}, timeout=timeout)
-    value_response.raise_for_status()
-    value_payload = value_response.json()
+    for row in position_rows:
+        if not isinstance(row.get("slug"), str) or not row["slug"]:
+            raise ValueError("v2 position missing slug")
+        for field in ("current_size", "current_value", "entry_cost_usdc", "unrealized_pnl", "avg_price", "current_price"):
+            if not isinstance(row.get(field), (int, float)):
+                raise ValueError(f"v2 position missing numeric {field}")
+    for row in activity_rows:
+        if row.get("type") in {"TRADE", "REDEEM"}:
+            for field in ("condition_id", "outcome_index", "size", "usdc_size"):
+                if row.get(field) is None:
+                    raise ValueError(f"v2 activity missing {field}")
 
-    activity_payload: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        activity_response = requests.get(
-            f"{DATA_API_BASE_URL}/activity",
-            params={"user": user, "limit": 500, "offset": offset, "excludeDepositsWithdrawals": "false"},
-            timeout=timeout,
-        )
-        activity_response.raise_for_status()
-        activity_batch = activity_response.json()
-        if not isinstance(activity_batch, list):
-            raise ValueError(f"unexpected activity response for {user}: {activity_batch!r}")
-        activity_payload.extend([a for a in activity_batch if isinstance(a, dict)])
-        if len(activity_batch) < 500:
-            break
-        offset += 500
+    # Keep the renderer's established field names while reading v2's snake_case contract.
+    positions = [
+        {
+            "title": row.get("title"), "slug": row.get("slug"), "outcome": row.get("outcome"),
+            "size": row.get("current_size"), "avgPrice": row.get("avg_price"),
+            "curPrice": row.get("current_price"), "currentValue": row.get("current_value"),
+            "cashPnl": row.get("unrealized_pnl"), "percentPnl": row.get("percent_pnl"),
+            "initialValue": row.get("entry_cost_usdc"), "realizedPnl": row.get("realized_pnl"),
+        }
+        for row in position_rows
+    ]
+    activity_payload = [
+        {**row, "conditionId": row.get("condition_id"),
+         "outcomeIndex": row.get("outcome_index"), "usdcSize": row.get("usdc_size")}
+        for row in activity_rows
+    ]
 
     return {
         "user": user,
         "positions": positions,
-        "value": value_payload if isinstance(value_payload, list) else [],
+        "value": [value_payload],
         "activity": activity_payload,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
     }

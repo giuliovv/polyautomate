@@ -1,4 +1,5 @@
 .venv/
+infra/cdk.out/
 .cache/
 
 # Byte-compiled / optimized / DLL files

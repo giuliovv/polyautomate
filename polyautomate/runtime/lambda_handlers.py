@@ -17,6 +17,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 LOGGER = logging.getLogger("lambda_handlers")
+LOGGER.setLevel(logging.INFO)
+logging.getLogger("longshot_executor").setLevel(logging.INFO)
 
 
 def _load_secret_env() -> dict[str, str]:

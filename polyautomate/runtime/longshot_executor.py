@@ -15,11 +15,12 @@ import requests
 
 from polyautomate.clients.polymarketdata import PMDClient, PMDError
 from polyautomate.clients.live_data import GammaLiveDataAdapter
+from polyautomate.clients.data_api_v2 import fetch_pages
+from polyautomate.exceptions import PolymarketAPIError
 from polyautomate.runtime.aws_state import load_json_state, save_json_state
 
 
 LOGGER = logging.getLogger("longshot_executor")
-DATA_API_BASE_URL = "https://data-api.polymarket.com"
 
 
 class InsufficientBalanceError(RuntimeError):
@@ -156,49 +157,20 @@ def _fetch_live_position_slugs(user: str, *, timeout: float = 10.0) -> set[str] 
     if not user:
         return set()
 
-    slugs: set[str] = set()
-    offset = 0
-    while True:
-        try:
-            response = requests.get(
-                f"{DATA_API_BASE_URL}/positions",
-                params={
-                    "user": user,
-                    "limit": 500,
-                    "offset": offset,
-                    "sizeThreshold": 0,
-                    "sortBy": "CURRENT",
-                    "sortDirection": "DESC",
-                },
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            batch = response.json()
-        except Exception:
-            LOGGER.exception("live_position_fetch_failed user=%s offset=%s", user, offset)
-            return None
-
-        if not isinstance(batch, list):
-            LOGGER.warning("live_position_fetch_unexpected user=%s payload=%r", user, batch)
-            return None
-
-        for position in batch:
-            if not isinstance(position, dict):
-                continue
-            slug = str(position.get("slug") or "").strip()
-            size = 0.0
-            try:
-                size = float(position.get("size") or 0)
-            except (TypeError, ValueError):
-                size = 0.0
-            if slug and size > 0:
-                slugs.add(slug)
-
-        if len(batch) < 500:
-            break
-        offset += 500
-
-    return slugs
+    try:
+        positions = fetch_pages("positions", {"user": user, "status": "OPEN", "limit": 500}, timeout=timeout)
+        slugs: set[str] = set()
+        for position in positions:
+            size = float(position["current_size"])
+            slug = position.get("slug")
+            if size > 0:
+                if not isinstance(slug, str) or not slug.strip():
+                    raise ValueError("positive position is missing a slug")
+                slugs.add(slug.strip())
+        return slugs
+    except Exception:
+        LOGGER.exception("live_position_fetch_failed user=%s", user)
+        return None
 
 
 def _send_telegram_message(text: str) -> None:
@@ -921,6 +893,12 @@ def run_once() -> int:
     for slug, pos in list(open_positions.items()):
         try:
             market = pmd.get_market(slug)
+        except PolymarketAPIError as exc:
+            if exc.status_code not in {404, 422}:
+                raise
+            # Keep the local position and its duplicate guard; do not invent a settlement.
+            LOGGER.warning("stale_position_market_unavailable slug=%s status=%s", slug, exc.status_code)
+            continue
         except PMDError:
             continue
         status = str(market.get("status", "")).lower()

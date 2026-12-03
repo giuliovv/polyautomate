@@ -77,6 +77,12 @@ Lambda resources:
 - `LambdaExecutorSchedule`: default `rate(1 hour)`
 - `LambdaPortfolioPublisherSchedule`: default `rate(5 minutes)`
 
+The executor and dashboard use Polymarket Data API v2 for read-only wallet
+positions, activity, and value. Position deduplication fails closed when the
+API or cursor pagination is incomplete. The Lambda image pins
+`polymarket-client==0.12.0`, matching the previously deployed order client;
+do not bump it as part of an unrelated Data API change.
+
 Deploy the shadow stack with the existing resource names:
 
 ```bash

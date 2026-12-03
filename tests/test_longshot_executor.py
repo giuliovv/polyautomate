@@ -22,6 +22,7 @@ from polyautomate.runtime.longshot_executor import (
     _place_order_signed,
 )
 from polyautomate.clients.live_data import GammaLiveDataAdapter
+from polyautomate.exceptions import PolymarketAPIError
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +648,27 @@ class TestGammaLiveDataProvider:
 
 
 class TestLivePositionDedup:
+    def test_stale_local_position_does_not_abort_dry_run(self):
+        from polyautomate.runtime import longshot_executor as mod
+
+        state = {"open_positions": {"old-market": {"slug": "old-market"}}, "closed_positions": []}
+        env = {"LONGSHOT_DATA_PROVIDER": "gamma_clob", "DRY_RUN": "1",
+               "LONGSHOT_DRY_RUN_LIVE_CHECKS": "1", "POLYMARKET_API_KEY": "key",
+               "POLYMARKET_SIGNING_KEY": "secret", "POLYMARKET_PASSPHRASE": "pass",
+               "POLYMARKET_ADDRESS": "0x0000000000000000000000000000000000000001"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(mod, "_fetch_usdc_balance", return_value=50), \
+             patch.object(mod, "_fetch_live_position_slugs", return_value=set()), \
+             patch.object(mod, "_load_state", return_value=state), \
+             patch.object(mod, "_save_state"), \
+             patch.object(mod, "_scan_candidates", return_value=[]) as scan, \
+             patch.object(mod, "GammaLiveDataAdapter") as adapter:
+            adapter.return_value.get_market.side_effect = PolymarketAPIError(404, "not found")
+            assert mod.run_once() == 0
+
+        assert "old-market" in state["open_positions"]
+        assert "old-market" in scan.call_args.kwargs["open_positions"]
+
     def test_fetch_live_position_slugs_filters_positive_positions(self):
         from polyautomate.runtime import longshot_executor as mod
 
@@ -655,14 +677,27 @@ class TestLivePositionDedup:
                 return None
 
             def json(self):
-                return [
-                    {"slug": "owned-market", "size": 5},
-                    {"slug": "zero-market", "size": 0},
-                    {"slug": "", "size": 3},
-                ]
+                return {"data": [
+                    {"slug": "owned-market", "current_size": 5},
+                    {"slug": "zero-market", "current_size": 0},
+                ], "pagination": {"has_more": False, "next_cursor": None}}
 
         with patch("polyautomate.runtime.longshot_executor.requests.get", return_value=Response()):
             assert mod._fetch_live_position_slugs("0xabc") == {"owned-market"}
+
+    def test_fetch_live_position_slugs_fails_closed_on_missing_slug(self):
+        from polyautomate.runtime import longshot_executor as mod
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"data": [{"slug": "", "current_size": 3}],
+                        "pagination": {"has_more": False, "next_cursor": None}}
+
+        with patch("polyautomate.runtime.longshot_executor.requests.get", return_value=Response()):
+            assert mod._fetch_live_position_slugs("0xabc") is None
 
     def test_fetch_live_position_slugs_returns_none_on_api_failure(self):
         from polyautomate.runtime import longshot_executor as mod
