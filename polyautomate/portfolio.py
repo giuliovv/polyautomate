@@ -317,6 +317,61 @@ def fetch_data_api_portfolio(user: str, *, timeout: int = 20) -> dict[str, Any]:
     }
 
 
+def _fmt_return(pct: float | None) -> str:
+    return "-" if pct is None else f"{pct:+.1f}%"
+
+
+RETURN_WINDOWS = (("24h", 1), ("7d", 7), ("30d", 30), ("90d", 90), ("Since 2026", None))
+
+
+def window_returns(
+    activity: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    since_ts: int = SINCE_2026_TS,
+) -> list[dict[str, Any]]:
+    """Return on capital for trades *entered* in each time window.
+
+    Trades are grouped per market/outcome and assigned to the window of their first
+    BUY. Value returned = redemptions + sale proceeds + current value of any still
+    held shares (lost positions are worth 0), so the result includes unrealized P&L.
+    """
+    now = now or datetime.now(timezone.utc)
+    now_ts = int(now.timestamp())
+    trades: dict[tuple[str, str], dict[str, float]] = {}
+    for row in activity:
+        if not isinstance(row, dict) or (_as_int(row.get("timestamp")) or 0) < since_ts:
+            continue
+        kind = str(row.get("type") or "").upper()
+        side = str(row.get("side") or "").upper()
+        usdc = _as_float(row.get("usdcSize") if row.get("usdcSize") is not None else row.get("size"))
+        key = (str(row.get("slug") or row.get("conditionId") or ""), str(row.get("outcome") or ""))
+        t = trades.setdefault(key, {"first": float("inf"), "cost": 0.0, "returned": 0.0})
+        ts = _as_int(row.get("timestamp")) or 0
+        if kind == "TRADE" and side == "BUY":
+            t["first"] = min(t["first"], ts)
+            t["cost"] += usdc
+        elif kind == "REDEEM" or (kind == "TRADE" and side == "SELL"):
+            t["returned"] += usdc
+    for pos in positions:
+        key = (str(pos.get("slug") or ""), str(pos.get("outcome") or ""))
+        if key in trades:
+            trades[key]["returned"] += _as_float(pos.get("currentValue"))
+
+    out = []
+    for label, days in RETURN_WINDOWS:
+        cutoff = since_ts if days is None else max(since_ts, now_ts - days * 86400)
+        cohort = [t for t in trades.values() if t["cost"] > 0 and t["first"] >= cutoff]
+        cost = sum(t["cost"] for t in cohort)
+        returned = sum(t["returned"] for t in cohort)
+        out.append({
+            "label": label, "trades": len(cohort), "invested": cost, "returned": returned,
+            "pnl": returned - cost, "return_pct": (returned - cost) / cost * 100 if cost > 0 else None,
+        })
+    return out
+
+
 def _is_lost_position(p: dict[str, Any]) -> bool:
     """A position priced at 0 with no value is a resolved loser, not an open one."""
     return (
@@ -412,6 +467,15 @@ def render_data_api_html(
         for p in positions
     ) or '<tr><td colspan="8" class="empty">No current positions.</td></tr>'
 
+    returns_rows = "".join(
+        f"<tr><td>{_esc(r['label'])}</td><td>{r['trades']}</td><td>{_usd(r['invested'])}</td>"
+        f"<td>{_usd(r['returned'])}</td>"
+        f"<td class='{'good' if r['pnl'] >= 0 else 'bad'}'>{_money(r['pnl'])}</td>"
+        f"<td class='{'good' if r['pnl'] >= 0 else 'bad'}'>"
+        f"{_fmt_return(r['return_pct'])}</td></tr>"
+        for r in window_returns([a for a in payload.get("activity", []) if isinstance(a, dict)], all_positions)
+    )
+
     closed_rows = "".join(
         f"<tr><td><strong>{_esc(a.get('title'))}</strong><div class='sub'>{_esc(a.get('slug'))}</div></td>"
         f"<td>{'Resolved (lost)' if a.get('lost') else _activity_time(a).strftime('%Y-%m-%d %H:%M UTC')}</td>"
@@ -500,6 +564,11 @@ def render_data_api_html(
   </section>
 
   <div class="stack">
+    <section class="card">
+      <h2>Returns by Time Frame</h2>
+      <div class="note">Return on capital for trades entered in each window: (redeemed + current value &minus; invested) &divide; invested. Includes unrealized value of positions still open; recent windows are mostly unresolved.</div>
+      <table><thead><tr><th>Entered in</th><th>Trades</th><th>Invested</th><th>Value now</th><th>P&L</th><th>Return</th></tr></thead><tbody>{returns_rows}</tbody></table>
+    </section>
     <section class="card">
       <h2>Current Positions</h2>
       <table><thead><tr><th>Market</th><th>Side</th><th>Size</th><th>Avg</th><th>Now</th><th>Value</th><th>P&L</th><th>%</th></tr></thead><tbody>{rows}</tbody></table>

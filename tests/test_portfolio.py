@@ -205,3 +205,22 @@ def test_resolved_loser_moves_from_current_to_closed():
     html = render_data_api_html(payload)
     current, closed = html.split("Closed / Redeemed Since 2026")
     assert "DeadMkt" not in current and "DeadMkt" in closed and "LiveMkt" in current
+
+
+def test_window_returns_by_entry_cohort():
+    from datetime import datetime, timezone
+    from polyautomate.portfolio import window_returns
+    now = datetime(2026, 6, 10, tzinfo=timezone.utc)
+    ts = lambda d: int(datetime(2026, 6, d, 12, tzinfo=timezone.utc).timestamp())
+    act = [
+        {"type": "TRADE", "side": "BUY", "slug": "a", "outcome": "Y", "usdcSize": 10, "timestamp": ts(9)},
+        {"type": "TRADE", "side": "BUY", "slug": "b", "outcome": "Y", "usdcSize": 10, "timestamp": ts(1)},
+        {"type": "REDEEM", "slug": "b", "outcome": "Y", "usdcSize": 15, "timestamp": ts(5)},
+        {"type": "TRADE", "side": "BUY", "slug": "c", "outcome": "Y", "usdcSize": 10, "timestamp": ts(2)},
+    ]
+    pos = [{"slug": "a", "outcome": "Y", "currentValue": 12}, {"slug": "c", "outcome": "Y", "currentValue": 0}]
+    r = {w["label"]: w for w in window_returns(act, pos, now=now)}
+    assert r["24h"]["trades"] == 1
+    assert r["7d"]["trades"] == 1 and round(r["7d"]["return_pct"], 1) == 20.0
+    assert r["30d"]["trades"] == 3
+    assert round(r["30d"]["pnl"], 2) == -3.0
