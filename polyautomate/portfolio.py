@@ -372,6 +372,26 @@ def window_returns(
     return out
 
 
+def capital_return(
+    activity: list[dict[str, Any]], portfolio_value: float, cash: float | None
+) -> dict[str, float | None]:
+    """Overall return on net deposited capital (equity vs. money put in)."""
+    deposits = withdrawals = 0.0
+    for row in activity:
+        kind = str(row.get("type") or "").upper()
+        amount = _as_float(row.get("usdcSize") if row.get("usdcSize") is not None else row.get("size"))
+        if kind == "DEPOSIT":
+            deposits += amount
+        elif kind == "WITHDRAWAL":
+            withdrawals += amount
+    equity = portfolio_value + (cash or 0.0)
+    pnl = equity + withdrawals - deposits
+    return {
+        "deposits": deposits, "withdrawals": withdrawals, "equity": equity, "pnl": pnl,
+        "return_pct": pnl / deposits * 100 if deposits > 0 else None,
+    }
+
+
 def _is_lost_position(p: dict[str, Any]) -> bool:
     """A position priced at 0 with no value is a resolved loser, not an open one."""
     return (
@@ -476,6 +496,15 @@ def render_data_api_html(
         for r in window_returns([a for a in payload.get("activity", []) if isinstance(a, dict)], all_positions)
     )
 
+    cap = capital_return([a for a in payload.get("activity", []) if isinstance(a, dict)], total_value, spendable_usdc)
+    if cap["return_pct"] is not None:
+        cap_cls = "good" if cap["pnl"] >= 0 else "bad"
+        returns_rows += (
+            f"<tr><td><strong>Overall, on deposited capital</strong></td><td>-</td><td>{_usd(cap['deposits'])}</td>"
+            f"<td>{_usd(cap['equity'])}</td><td class='{cap_cls}'>{_money(cap['pnl'])}</td>"
+            f"<td class='{cap_cls}'><strong>{_fmt_return(cap['return_pct'])}</strong></td></tr>"
+        )
+
     closed_rows = "".join(
         f"<tr><td><strong>{_esc(a.get('title'))}</strong><div class='sub'>{_esc(a.get('slug'))}</div></td>"
         f"<td>{'Resolved (lost)' if a.get('lost') else _activity_time(a).strftime('%Y-%m-%d %H:%M UTC')}</td>"
@@ -566,8 +595,8 @@ def render_data_api_html(
   <div class="stack">
     <section class="card">
       <h2>Returns by Time Frame</h2>
-      <div class="note">Return on capital for trades entered in each window: (redeemed + current value &minus; invested) &divide; invested. Includes unrealized value of positions still open; recent windows are mostly unresolved.</div>
-      <table><thead><tr><th>Entered in</th><th>Trades</th><th>Invested</th><th>Value now</th><th>P&L</th><th>Return</th></tr></thead><tbody>{returns_rows}</tbody></table>
+      <div class="note">Windowed rows: return on amount staked for trades entered in each window, (redeemed + current value &minus; staked) &divide; staked. Staked sums every buy, so money recycled into new trades counts again and these percentages understate the return on your own money. The last row is the true overall return: (portfolio value + cash &minus; deposits) &divide; deposits.</div>
+      <table><thead><tr><th>Entered in</th><th>Trades</th><th>Staked / deposited</th><th>Value now</th><th>P&L</th><th>Return</th></tr></thead><tbody>{returns_rows}</tbody></table>
     </section>
     <section class="card">
       <h2>Current Positions</h2>

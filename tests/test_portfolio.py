@@ -224,3 +224,10 @@ def test_window_returns_by_entry_cohort():
     assert r["7d"]["trades"] == 1 and round(r["7d"]["return_pct"], 1) == 20.0
     assert r["30d"]["trades"] == 3
     assert round(r["30d"]["pnl"], 2) == -3.0
+
+
+def test_capital_return_on_deposits():
+    from polyautomate.portfolio import capital_return
+    act = [{"type": "DEPOSIT", "usdcSize": 100}, {"type": "WITHDRAWAL", "usdcSize": 10}]
+    c = capital_return(act, 100.0, 5.0)
+    assert round(c["pnl"], 2) == 15.0 and round(c["return_pct"], 1) == 15.0
