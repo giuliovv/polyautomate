@@ -317,6 +317,36 @@ def fetch_data_api_portfolio(user: str, *, timeout: int = 20) -> dict[str, Any]:
     }
 
 
+def _is_lost_position(p: dict[str, Any]) -> bool:
+    """A position priced at 0 with no value is a resolved loser, not an open one."""
+    return (
+        _as_float(p.get("size")) > 0
+        and _as_float(p.get("curPrice")) <= 0
+        and _as_float(p.get("currentValue")) <= 0
+    )
+
+
+def _with_lost_positions(summary: dict[str, Any], lost: list[dict[str, Any]]) -> dict[str, Any]:
+    if not lost:
+        return summary
+    rows = [
+        {
+            "timestamp": None, "title": p.get("title"), "slug": p.get("slug"),
+            "outcome": p.get("outcome"), "size": _as_float(p.get("size")),
+            "proceeds": 0.0, "cost": _as_float(p.get("initialValue")),
+            "pnl": -_as_float(p.get("initialValue")), "lost": True,
+        }
+        for p in lost
+    ]
+    out = dict(summary)
+    out["closed"] = list(summary.get("closed", [])) + rows
+    out["closed_count"] = len(out["closed"])
+    out["losses"] = _as_float(summary.get("losses")) + len(rows)
+    out["realized_pnl"] = _as_float(summary.get("realized_pnl")) + sum(r["pnl"] for r in rows)
+    out["win_rate"] = _as_float(summary.get("wins")) / max(out["wins"] + out["losses"], 1)
+    return out
+
+
 def _portfolio_value(payload: dict[str, Any]) -> float:
     rows = payload.get("value") or []
     if isinstance(rows, list) and rows:
@@ -338,8 +368,12 @@ def render_data_api_html(
     *,
     spendable_usdc: float | None = None,
 ) -> str:
+    all_positions = [p for p in payload.get("positions", []) if isinstance(p, dict)]
+    # Resolved losers stay in the API's OPEN list at price 0 until cleared; they are
+    # already closed, so treat them as realized losses rather than current positions.
+    lost_positions = [p for p in all_positions if _is_lost_position(p)]
     positions = sorted(
-        [p for p in payload.get("positions", []) if isinstance(p, dict)],
+        [p for p in all_positions if not _is_lost_position(p)],
         key=lambda p: _as_float(p.get("currentValue")),
         reverse=True,
     )
@@ -349,6 +383,7 @@ def render_data_api_html(
     total_initial = sum(_as_float(p.get("initialValue")) for p in positions)
     unrealized_pnl = sum(_as_float(p.get("cashPnl")) for p in positions)
     activity_summary = realized_activity_summary([a for a in payload.get("activity", []) if isinstance(a, dict)])
+    activity_summary = _with_lost_positions(activity_summary, lost_positions)
     realized_pnl = _as_float(activity_summary.get("realized_pnl"))
     total_pnl = realized_pnl + unrealized_pnl
     winners = sum(1 for p in positions if _as_float(p.get("cashPnl")) > 0)
@@ -379,13 +414,13 @@ def render_data_api_html(
 
     closed_rows = "".join(
         f"<tr><td><strong>{_esc(a.get('title'))}</strong><div class='sub'>{_esc(a.get('slug'))}</div></td>"
-        f"<td>{_activity_time(a).strftime('%Y-%m-%d %H:%M UTC')}</td>"
+        f"<td>{'Resolved (lost)' if a.get('lost') else _activity_time(a).strftime('%Y-%m-%d %H:%M UTC')}</td>"
         f"<td>{_esc(a.get('outcome'))}</td>"
         f"<td>{_as_float(a.get('size')):.4g}</td>"
         f"<td>{_usd(_as_float(a.get('cost')))}</td>"
         f"<td>{_usd(_as_float(a.get('proceeds')))}</td>"
         f"<td class='{ 'good' if _as_float(a.get('pnl')) >= 0 else 'bad' }'>{_money(_as_float(a.get('pnl')))}</td></tr>"
-        for a in activity_summary.get("closed", [])[-25:][::-1]
+        for a in sorted(activity_summary.get("closed", []), key=lambda r: (r.get("lost") is None, _as_int(r.get("timestamp")) or 0))[-25:][::-1]
     ) or '<tr><td colspan="7" class="empty">No redeemed/closed trades since 2026-01-01.</td></tr>'
 
     recent_activity = [

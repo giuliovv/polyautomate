@@ -189,3 +189,19 @@ def test_realized_activity_summary_matches_redeems_to_buys():
     assert summary["wins"] == 1
     assert summary["realized_pnl"] == pytest.approx(0.75)
     assert summary["open_cost_basis_from_activity"] == pytest.approx(4.5)
+
+
+def test_resolved_loser_moves_from_current_to_closed():
+    from polyautomate.portfolio import render_data_api_html
+    payload = {
+        "user": "0x1", "fetched_at": "2026-01-01T00:00:00+00:00", "activity": [], "value": [{"value": 5}],
+        "positions": [
+            {"title": "LiveMkt", "slug": "live", "outcome": "Yes", "size": 5, "curPrice": 0.9,
+             "currentValue": 4.5, "initialValue": 4.0, "cashPnl": 0.5},
+            {"title": "DeadMkt", "slug": "dead", "outcome": "Yes", "size": 5, "curPrice": 0,
+             "currentValue": 0, "initialValue": 3.0, "cashPnl": -3.0},
+        ],
+    }
+    html = render_data_api_html(payload)
+    current, closed = html.split("Closed / Redeemed Since 2026")
+    assert "DeadMkt" not in current and "DeadMkt" in closed and "LiveMkt" in current
