@@ -231,3 +231,16 @@ def test_capital_return_on_deposits():
     act = [{"type": "DEPOSIT", "usdcSize": 100}, {"type": "WITHDRAWAL", "usdcSize": 10}]
     c = capital_return(act, 100.0, 5.0)
     assert round(c["pnl"], 2) == 15.0 and round(c["return_pct"], 1) == 15.0
+
+
+def test_history_returns_exclude_deposits():
+    from polyautomate.portfolio import append_snapshot, history_returns
+    day = 86400
+    hist = [{"ts": 0, "equity": 100.0, "deposits": 100.0, "withdrawals": 0.0}]
+    cur = {"ts": 2 * day, "equity": 160.0, "deposits": 150.0, "withdrawals": 0.0}
+    r = {x["label"]: x for x in history_returns(hist, cur)}
+    assert round(r["24h"]["pnl"], 2) == 10.0  # +60 equity, +50 deposited
+    assert round(r["24h"]["return_pct"], 2) == round(10 / 150 * 100, 2)
+    assert r["7d"]["return_pct"] is None and r["7d"]["since"] == 0
+    assert append_snapshot(hist, {"ts": 60, "equity": 1, "deposits": 1, "withdrawals": 0}) is hist
+    assert len(append_snapshot(hist, {"ts": 7200, "equity": 1, "deposits": 1, "withdrawals": 0})) == 2

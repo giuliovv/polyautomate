@@ -111,8 +111,31 @@ def portfolio_handler(event: dict[str, Any] | None, context: Any) -> dict[str, A
     if not user:
         raise RuntimeError("missing POLYMARKET_ADDRESS for portfolio publisher")
 
-    write_data_api_report(user, out_path, include_clob_balance=os.getenv("PORTFOLIO_INCLUDE_CLOB_BALANCE", "1") == "1")
-    boto3.client("s3", region_name=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")).put_object(
+    s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION"))
+    history_bucket = os.getenv("LONGSHOT_STATE_BUCKET", "").strip()
+    history_key = os.getenv("PORTFOLIO_HISTORY_KEY", "portfolio/equity-history.json")
+    history: list[dict[str, Any]] | None = None
+    if history_bucket:
+        try:
+            history = json.loads(s3.get_object(Bucket=history_bucket, Key=history_key)["Body"].read())
+            if not isinstance(history, list):
+                history = []
+        except s3.exceptions.NoSuchKey:
+            history = []
+        except Exception:
+            # Never overwrite existing history after a failed read; render without it.
+            LOGGER.exception("portfolio_history_load_failed")
+            history = None
+
+    new_history = write_data_api_report(
+        user, out_path,
+        include_clob_balance=os.getenv("PORTFOLIO_INCLUDE_CLOB_BALANCE", "1") == "1",
+        history=history,
+    )
+    if history_bucket and new_history is not None and new_history is not history:
+        s3.put_object(Bucket=history_bucket, Key=history_key, Body=json.dumps(new_history).encode("utf-8"),
+                      ContentType="application/json")
+    s3.put_object(
         Bucket=bucket,
         Key=key,
         Body=out_path.read_bytes(),

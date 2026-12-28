@@ -392,6 +392,52 @@ def capital_return(
     }
 
 
+HISTORY_MIN_GAP_S = 3600
+HISTORY_WINDOWS = (("24h", 1), ("7d", 7), ("30d", 30), ("90d", 90))
+
+
+def make_snapshot(
+    payload: dict[str, Any], spendable_usdc: float | None, *, now: datetime | None = None
+) -> dict[str, float]:
+    cap = capital_return(
+        [a for a in payload.get("activity", []) if isinstance(a, dict)],
+        _portfolio_value(payload), spendable_usdc,
+    )
+    return {
+        "ts": int((now or datetime.now(timezone.utc)).timestamp()),
+        "equity": float(cap["equity"] or 0.0),
+        "deposits": float(cap["deposits"] or 0.0),
+        "withdrawals": float(cap["withdrawals"] or 0.0),
+    }
+
+
+def append_snapshot(history: list[dict[str, Any]], snap: dict[str, float]) -> list[dict[str, Any]]:
+    """Append at most one snapshot per hour so the series stays small."""
+    if history and snap["ts"] - int(history[-1].get("ts", 0)) < HISTORY_MIN_GAP_S:
+        return history
+    return [*history, snap]
+
+
+def history_returns(history: list[dict[str, Any]], current: dict[str, float]) -> list[dict[str, Any]]:
+    """Flow-adjusted equity return per window: deposits/withdrawals are not counted as gains."""
+    rows = sorted((h for h in history if isinstance(h, dict) and "ts" in h), key=lambda h: h["ts"])
+    out = []
+    for label, days in HISTORY_WINDOWS:
+        target = current["ts"] - days * 86400
+        past = [h for h in rows if h["ts"] <= target]
+        if not past:
+            out.append({"label": label, "pnl": None, "return_pct": None,
+                        "since": rows[0]["ts"] if rows else None})
+            continue
+        then = past[-1]
+        flow = (current["deposits"] - current["withdrawals"]) - (then["deposits"] - then["withdrawals"])
+        pnl = (current["equity"] - then["equity"]) - flow
+        base = then["equity"] + max(flow, 0.0)
+        out.append({"label": label, "pnl": pnl, "since": then["ts"],
+                    "return_pct": pnl / base * 100 if base > 0 else None})
+    return out
+
+
 def _is_lost_position(p: dict[str, Any]) -> bool:
     """A position priced at 0 with no value is a resolved loser, not an open one."""
     return (
@@ -442,6 +488,7 @@ def render_data_api_html(
     payload: dict[str, Any],
     *,
     spendable_usdc: float | None = None,
+    history: list[dict[str, Any]] | None = None,
 ) -> str:
     all_positions = [p for p in payload.get("positions", []) if isinstance(p, dict)]
     # Resolved losers stay in the API's OPEN list at price 0 until cleared; they are
@@ -504,6 +551,22 @@ def render_data_api_html(
             f"<td>{_usd(cap['equity'])}</td><td class='{cap_cls}'>{_money(cap['pnl'])}</td>"
             f"<td class='{cap_cls}'><strong>{_fmt_return(cap['return_pct'])}</strong></td></tr>"
         )
+
+    history_rows = ""
+    if history is not None:
+        snap = make_snapshot(payload, spendable_usdc)
+        for r in history_returns(history, snap):
+            if r["return_pct"] is None:
+                since = ""
+                if r["since"]:
+                    since = f" (tracking since {datetime.fromtimestamp(r['since'], tz=timezone.utc):%Y-%m-%d %H:%M} UTC)"
+                history_rows += f"<tr><td>Last {r['label']}</td><td colspan='2' class='sub'>collecting data{since}</td></tr>"
+            else:
+                cls = "good" if r["pnl"] >= 0 else "bad"
+                history_rows += (
+                    f"<tr><td>Last {r['label']}</td><td class='{cls}'>{_money(r['pnl'])}</td>"
+                    f"<td class='{cls}'><strong>{_fmt_return(r['return_pct'])}</strong></td></tr>"
+                )
 
     closed_rows = "".join(
         f"<tr><td><strong>{_esc(a.get('title'))}</strong><div class='sub'>{_esc(a.get('slug'))}</div></td>"
@@ -597,6 +660,11 @@ def render_data_api_html(
       <h2>Returns by Time Frame</h2>
       <div class="note">Windowed rows: return on amount staked for trades entered in each window, (redeemed + current value &minus; staked) &divide; staked. Staked sums every buy, so money recycled into new trades counts again and these percentages understate the return on your own money. The last row is the true overall return: (portfolio value + cash &minus; deposits) &divide; deposits.</div>
       <table><thead><tr><th>Entered in</th><th>Trades</th><th>Staked / deposited</th><th>Value now</th><th>P&L</th><th>Return</th></tr></thead><tbody>{returns_rows}</tbody></table>
+    </section>
+    <section class="card">
+      <h2>Portfolio Return (equity, net of deposits)</h2>
+      <div class="note">Change in portfolio value + cash over the window, excluding deposits and withdrawals, divided by starting equity. Built from hourly snapshots, so each window fills in as history accumulates.</div>
+      <table><thead><tr><th>Window</th><th>P&L</th><th>Return</th></tr></thead><tbody>{history_rows}</tbody></table>
     </section>
     <section class="card">
       <h2>Current Positions</h2>
@@ -730,14 +798,25 @@ def write_report(state_path: Path, output_path: Path) -> None:
     output_path.write_text(render_html(state, state_path=state_path), encoding="utf-8")
 
 
-def write_data_api_report(user: str, output_path: Path, *, include_clob_balance: bool = False) -> None:
+def write_data_api_report(
+    user: str,
+    output_path: Path,
+    *,
+    include_clob_balance: bool = False,
+    history: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Write the report. If ``history`` is given, returns it with a new snapshot appended."""
     payload = fetch_data_api_portfolio(user)
     spendable_usdc = _fetch_spendable_usdc_from_env() if include_clob_balance else None
+    new_history = None
+    if history is not None:
+        new_history = append_snapshot(history, make_snapshot(payload, spendable_usdc))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        render_data_api_html(payload, spendable_usdc=spendable_usdc),
+        render_data_api_html(payload, spendable_usdc=spendable_usdc, history=new_history),
         encoding="utf-8",
     )
+    return new_history
 
 
 def serve(state_path: Path, host: str, port: int, *, user: str | None = None, include_clob_balance: bool = False) -> None:
